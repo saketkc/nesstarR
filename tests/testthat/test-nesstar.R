@@ -77,3 +77,11 @@ test_that("compare finds changed values and matches punctuated names", {
   expect_false(cmp$in_nesstar[cmp$column == "EXTRA"])
   expect_error(nesstar_compare(x, 1, ref[1:2, ]), "reference has 2 rows")
 })
+
+test_that("a failed export leaves no output file", {
+  x <- nesstar_parse(example_path())
+  x$datasets[[1]]$variables[[1]]$data_length <- 1 # too short: decoding errors
+  out <- tempfile()
+  expect_error(nesstar_export(x, out, compress = FALSE))
+  expect_length(list.files(out), 0)
+})

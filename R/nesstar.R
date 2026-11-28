@@ -70,7 +70,15 @@ nesstar_datasets <- function(x) {
 #' @param dataset_number Integer dataset number (as shown by
 #'   \code{\link{nesstar_datasets}}).
 #' @return A data frame with one row for each variable. The columns give the
-#'   storage format of the variable.
+#'   storage format of the variable as declared in the file, and how
+#'   \code{\link{nesstar_read_dataset}} will decode it: \code{type}
+#'   (\code{"numeric"} or \code{"character"}), \code{stored_width} (bytes
+#'   per row of a text column) and
+#'   \code{layout}. \code{layout} is \code{"declared"} when the column is
+#'   stored as declared. Older files give \code{"numeric_as_text"},
+#'   \code{"float64_blocked"}, \code{"padded"} or \code{"narrow_text"}, and
+#'   columns without data give \code{"empty"} or \code{"unsupported"} and
+#'   are read as \code{NA} (or \code{""} for an empty text column).
 #' @examples
 #' path <- system.file("extdata", "example.Nesstar", package = "nesstarR")
 #' x <- nesstar_parse(path)
@@ -80,6 +88,7 @@ nesstar_variables <- function(x, dataset_number) {
   stopifnot(inherits(x, "nesstar_binary"))
   ds <- .find_dataset(x, dataset_number)
   rows <- lapply(ds$variables, function(v) {
+    r <- .resolve_column(v, ds$row_count)
     data.frame(
       name               = v$name,
       variable_id        = v$variable_id,
@@ -89,6 +98,9 @@ nesstar_variables <- function(x, dataset_number) {
       width_value        = v$width_value,
       data_offset        = v$data_offset,
       data_length        = v$data_length,
+      type               = r$type,
+      stored_width       = r$stored_width,
+      layout             = r$layout,
       stringsAsFactors   = FALSE
     )
   })
@@ -105,14 +117,19 @@ nesstar_variables <- function(x, dataset_number) {
 #' @param dataset_number Integer dataset number.
 #' @param columns Character vector of the column names to read. If
 #'   \code{NULL} (the default), the function reads all columns.
+#' @param skip Number of rows to skip before reading.
+#' @param n_max Maximum number of rows to read. Read a large dataset in
+#'   blocks of rows with \code{skip} and \code{n_max} to decrease the memory
+#'   use.
 #' @return A \code{data.frame}.
 #' @examples
 #' path <- system.file("extdata", "example.Nesstar", package = "nesstarR")
 #' x <- nesstar_parse(path)
 #' nesstar_read_dataset(x, dataset_number = 1)
 #' nesstar_read_dataset(x, dataset_number = 1, columns = c("AGE", "NAME"))
+#' nesstar_read_dataset(x, dataset_number = 1, skip = 1, n_max = 2)
 #' @export
-nesstar_read_dataset <- function(x, dataset_number, columns = NULL) {
+nesstar_read_dataset <- function(x, dataset_number, columns = NULL, skip = 0L, n_max = Inf) {
   stopifnot(inherits(x, "nesstar_binary"))
   ds <- .find_dataset(x, dataset_number)
   vars <- ds$variables
@@ -125,7 +142,9 @@ nesstar_read_dataset <- function(x, dataset_number, columns = NULL) {
     }
   }
 
-  cols <- .decode_columns(x$path, vars, ds$row_count)
+  skip <- min(max(as.integer(skip), 0L), ds$row_count)
+  n_rows <- as.integer(min(n_max, ds$row_count - skip))
+  cols <- .decode_columns(x$path, vars, ds$row_count, skip, n_rows)
   as.data.frame(cols, stringsAsFactors = FALSE, check.names = FALSE)
 }
 
@@ -170,35 +189,38 @@ nesstar_export <- function(x, output_dir, datasets = NULL,
       output_dir,
       paste0(stem, "_ds", sprintf("%02d", ds$dataset_number), ext)
     )
-    vars <- ds$variables
-    nrow <- ds$row_count
-
-    con <- if (compress) gzfile(out_path, "wt") else file(out_path, "wt")
-    on.exit(try(close(con), silent = TRUE), add = TRUE)
-
-    first_chunk <- TRUE
-    row <- 0L
-    while (row < nrow) {
-      n_rows <- min(chunk_size, nrow - row)
-      chunk <- .decode_columns(x$path, vars, nrow, row, n_rows)
-      df <- as.data.frame(chunk, stringsAsFactors = FALSE, check.names = FALSE)
-      utils::write.table(df,
-        file = con, sep = ",", row.names = FALSE,
-        col.names = first_chunk, na = "",
-        fileEncoding = "UTF-8", quote = TRUE,
-        qmethod = "double"
-      )
-      first_chunk <- FALSE
-      row <- row + n_rows
-    }
-
-    close(con)
-    on.exit(NULL)
+    .write_dataset(x$path, ds, out_path, compress, chunk_size)
     paths[i] <- out_path
-    message("Wrote: ", basename(out_path), " (", nrow, " rows)")
+    message("Wrote: ", basename(out_path), " (", ds$row_count, " rows)")
   }
 
   invisible(paths)
+}
+
+# .part then rename
+.write_dataset <- function(path, ds, out_path, compress, chunk_size) {
+  part <- paste0(out_path, ".part")
+  con <- if (compress) gzfile(part, "wt") else file(part, "wt")
+  on.exit({
+    try(close(con), silent = TRUE)
+    unlink(part)
+  })
+  nrow <- ds$row_count
+  row <- 0L
+  while (row < nrow) {
+    n_rows <- min(chunk_size, nrow - row)
+    chunk <- .decode_columns(path, ds$variables, nrow, row, n_rows)
+    df <- as.data.frame(chunk, stringsAsFactors = FALSE, check.names = FALSE)
+    utils::write.table(df,
+      file = con, sep = ",", row.names = FALSE,
+      col.names = row == 0L, na = "",
+      fileEncoding = "UTF-8", quote = TRUE,
+      qmethod = "double"
+    )
+    row <- row + n_rows
+  }
+  close(con)
+  if (!file.rename(part, out_path)) stop("Could not rename ", part, " to ", out_path)
 }
 
 .find_dataset <- function(x, dataset_number) {
@@ -228,13 +250,9 @@ nesstar_export <- function(x, output_dir, datasets = NULL,
 # Decode rows row_start to row_start + n_rows - 1 (0-based) of each variable.
 # The C decoder reads only the bytes of these rows. total_nrow is needed to
 # resolve mode_code 0 and 1 variables.
-.decode_columns <- function(path, vars, total_nrow,
-                            row_start = 0L, n_rows = total_nrow) {
+.decode_columns <- function(path, vars, total_nrow, row_start = 0L, n_rows = total_nrow) {
   read <- function(offset, n) .read_bytes(path, offset, n)
   cols <- lapply(vars, function(v) {
-    if (v$data_length == 0 || !v$mode_code %in% c(0L, 1L, 5L)) {
-      return(if (v$mode_code == 1L) character(n_rows) else rep(NA_real_, n_rows))
-    }
     .Call(
       "nesstar_decode_column_range",
       read,
@@ -251,4 +269,12 @@ nesstar_export <- function(x, output_dir, datasets = NULL,
   })
   names(cols) <- vapply(vars, `[[`, character(1), "name")
   cols
+}
+
+.resolve_column <- function(v, total_nrow) {
+  .Call(
+    "nesstar_resolve_column",
+    v$data_length, v$mode_code, v$value_format_code, v$width_value,
+    as.numeric(total_nrow)
+  )
 }

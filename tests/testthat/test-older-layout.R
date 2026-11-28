@@ -41,7 +41,9 @@ test_that("a data region too short for any mode still errors", {
 # real NSS microdata cannot be redistributed
 nss52_path <- function() {
   p <- Sys.getenv("NESSTAR_52_PATH")
-  if (nzchar(p)) return(p)
+  if (nzchar(p)) {
+    return(p)
+  }
   f <- nesstar_files(path.expand("~/data/nss_health_raw/IND-NSSO-SHC-1995-v2.1"))
   if (length(f)) f[1] else ""
 }
@@ -78,4 +80,43 @@ test_that("NSS 52nd round: every dataset reads, with plausible numbers", {
   hosp <- keep[["19"]]
   expect_equal(nrow(hosp), 26526L)
   expect_true(all(hosp$AGE >= 0 & hosp$AGE <= 110, na.rm = TRUE))
+})
+
+test_that("a text column stored narrower than its declared width uses the stored width", {
+  x <- nesstar_parse(example_path())
+  # stored width 4, declared 6, no padding, like TUS 2024 Stratum (3 declared, 2 stored)
+  x <- set_var(x, "NAME", width_value = 6L, data_length = 4 * 4)
+  expect_equal(nesstar_read_dataset(x, 1)$NAME, c("ab", "cde", "", "wxyz"))
+})
+
+test_that("skip and n_max read a block of rows", {
+  x <- nesstar_parse(example_path())
+  all <- nesstar_read_dataset(x, 1)
+  part <- nesstar_read_dataset(x, 1, skip = 1, n_max = 2)
+  expect_equal(part, all[2:3, ], ignore_attr = TRUE)
+  expect_equal(nrow(nesstar_read_dataset(x, 1, skip = nrow(all))), 0L)
+})
+
+test_that("nesstar_variables reports the layout the decoder uses", {
+  x <- set_var(nesstar_parse(example_path()), "AGE", mode_code = 1L, width_value = 2L)
+  x <- set_var(x, "NAME", width_value = 6L, data_length = 4 * 4)
+  v <- nesstar_variables(x, 1)
+  rownames(v) <- v$name
+  expect_equal(v["AGE", c("type", "layout")], data.frame(type = "numeric", layout = "numeric_as_text", row.names = "AGE"))
+  expect_equal(
+    v["NAME", c("type", "stored_width", "layout")],
+    data.frame(type = "character", stored_width = 4L, layout = "narrow_text", row.names = "NAME")
+  )
+  expect_equal(unique(v[c("GROUP", "INCOME"), "layout"]), "declared")
+})
+
+test_that("an empty column is reported and read with the same type", {
+  x <- set_var(nesstar_parse(example_path()), "NAME", data_length = 0)
+  x <- set_var(x, "AGE", data_length = 0)
+  v <- nesstar_variables(x, 1)
+  expect_equal(v$layout[v$name %in% c("NAME", "AGE")], c("empty", "empty"))
+  df <- nesstar_read_dataset(x, 1)
+  expect_equal(df$NAME, rep("", 4))
+  expect_equal(df$AGE, rep(NA_real_, 4))
+  expect_equal(v$type[match(c("NAME", "AGE"), v$name)], c("character", "numeric"))
 })

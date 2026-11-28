@@ -14,7 +14,15 @@ nesstar_variables(x, dataset_number)
 }
 \value{
 A data frame with one row for each variable. The columns give the
-  storage format of the variable.
+  storage format of the variable as declared in the file, and how
+  \code{\link{nesstar_read_dataset}} will decode it: \code{type}
+  (\code{"numeric"} or \code{"character"}), \code{stored_width} (bytes
+  per row of a text column) and
+  \code{layout}. \code{layout} is \code{"declared"} when the column is
+  stored as declared. Older files give \code{"numeric_as_text"},
+  \code{"float64_blocked"}, \code{"padded"} or \code{"narrow_text"}, and
+  columns without data give \code{"empty"} or \code{"unsupported"} and
+  are read as \code{NA} (or \code{""} for an empty text column).
 }
 \description{
 List variables in one dataset

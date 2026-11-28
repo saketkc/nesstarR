@@ -1,6 +1,8 @@
 corpus_files <- function() {
   dir <- Sys.getenv("NESSTAR_CORPUS_DIR")
-  if (!nzchar(dir)) return(character())
+  if (!nzchar(dir)) {
+    return(character())
+  }
   nesstar_files(dir)
 }
 

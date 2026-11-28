@@ -1,7 +1,7 @@
 Package: nesstarR
 Type: Package
 Title: Read and Export 'Nesstar' Binary Files
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: person("Saket", "Choudhary", email = "saketc@iitb.ac.in",
     role = c("aut", "cre", "cph"), comment = c(ORCID = "0000-0001-5202-7633"))
 Description: Reads '.Nesstar' binary files into data frames. '.Nesstar'
@@ -9,7 +9,7 @@ Description: Reads '.Nesstar' binary files into data frames. '.Nesstar'
     from the International Household Survey Network
     <https://www.ihsn.org/node/557>. Statistical agencies, for example the
     Ministry of Statistics and Programme Implementation ('MoSPI', India),
-    publish survey microdata in this format. 
+    publish survey microdata in this format.
 License: MIT + file LICENSE
 URL: https://nesstarr.saketlab.org, https://github.com/saketkc/nesstarR
 BugReports: https://github.com/saketkc/nesstarR/issues
@@ -29,4 +29,4 @@ Config/testthat/edition: 3
 Config/Needs/website: pkgdown, archive, saketkc/mospiR
 VignetteBuilder: knitr
 NeedsCompilation: yes
-Config/roxygen2/version: 8.1.0
+Config/roxygen2/version: 8.1.1

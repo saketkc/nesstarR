@@ -473,8 +473,6 @@ SEXP nesstar_decode_huffman(SEXP raw_bytes) {
     return mkString(out);
 }
 
-/* ---------------------------------- decode one dataset column to R vector */
-
 /* size of the first rows of a column */
 static size_t column_bytes(int mode, int fmt, int width, size_t rows) {
     if (mode == MODE_STRING) return rows * (size_t)width;
@@ -495,7 +493,6 @@ static size_t column_bytes(int mode, int fmt, int width, size_t rows) {
 static SEXP decode_column_impl(const uint8_t *col, size_t col_len, int mode, int fmt,
                                 double off_i64, int width,
                                 int row_start, int n_rows) {
-    if (row_start < 0 || n_rows < 0) error("negative row range");
     size_t end_row = (size_t)row_start + (size_t)n_rows;
     size_t need = column_bytes(mode, fmt, width, end_row);
     if (need > col_len)
@@ -514,8 +511,6 @@ static SEXP decode_column_impl(const uint8_t *col, size_t col_len, int mode, int
         UNPROTECT(1);
         return out;
     }
-
-    if (mode != MODE_NUMERIC) error("unsupported mode_code %d", mode);
 
     SEXP out = PROTECT(allocVector(REALSXP, n_rows));
     double *d = REAL(out);
@@ -594,6 +589,87 @@ static SEXP decode_column_impl(const uint8_t *col, size_t col_len, int mode, int
     return out;
 }
 
+/* older NSS files (mode 0/1) misdeclare mode and width */
+typedef enum {
+    LAYOUT_DECLARED = 0,
+    LAYOUT_NUMERIC_AS_TEXT,  /* length is exactly the numeric size */
+    LAYOUT_FLOAT64_BLOCKED,  /* k * 8 bytes per row, values first */
+    LAYOUT_PADDED,           /* region k * (2n + 100) */
+    LAYOUT_NARROW_TEXT,      /* narrower than declared, no padding */
+    LAYOUT_EMPTY,            /* data_length 0: "" if mode 1, else NA */
+    LAYOUT_UNSUPPORTED       /* unknown mode_code: NA */
+} Layout;
+
+static const char *LAYOUT_NAMES[] = {
+    "declared", "numeric_as_text", "float64_blocked", "padded",
+    "narrow_text", "empty", "unsupported"
+};
+
+typedef struct { int mode; int width; Layout layout; } Resolved;
+
+/* reads no bytes */
+static Resolved resolve_column(int mode, int fmt, int width, size_t col_len, size_t total) {
+    Resolved r = {mode, width, LAYOUT_DECLARED};
+    if (col_len == 0) {
+        r.mode = mode == MODE_STRING ? MODE_STRING : MODE_NUMERIC;
+        r.layout = LAYOUT_EMPTY;
+        return r;
+    }
+    if (mode == MODE_NUMERIC) return r;
+    if (mode != 0 && mode != MODE_STRING) {
+        r.mode = MODE_NUMERIC;
+        r.layout = LAYOUT_UNSUPPORTED;
+        return r;
+    }
+
+    size_t num = column_bytes(MODE_NUMERIC, fmt, 0, total);
+    size_t text = column_bytes(MODE_STRING, fmt, width, total);
+    size_t padded = 2 * total + 100;
+    r.mode = MODE_STRING;
+
+    if (num > 0 && col_len == num && (mode == 0 || text > col_len)) {
+        r.mode = MODE_NUMERIC;
+        if (mode == MODE_STRING || col_len != text) r.layout = LAYOUT_NUMERIC_AS_TEXT;
+        return r;
+    }
+    /* NSS 68th Type 1 Combined_multiplier: k = 2 */
+    if (mode == 0 && fmt == FMT_FLOAT64 && num > 0 && col_len != text && col_len % num == 0) {
+        r.mode = MODE_NUMERIC;
+        r.layout = LAYOUT_FLOAT64_BLOCKED;
+        return r;
+    }
+    if (col_len != text && col_len % padded == 0) {
+        /* k <= UINT32_MAX / 100: data_length is 32-bit */
+        size_t k = col_len / padded;
+        r.layout = LAYOUT_PADDED;
+        if (fmt == FMT_FLOAT64 && k == 8) r.mode = MODE_NUMERIC;
+        else r.width = (int)k;
+        return r;
+    }
+    /* TUS 2024 Stratum: width 3, 2 bytes per row */
+    if (total > 0 && col_len < text && col_len % total == 0) {
+        r.width = (int)(col_len / total);
+        r.layout = LAYOUT_NARROW_TEXT;
+    }
+    /* otherwise text as declared; decode_column_impl errors if too short */
+    return r;
+}
+
+/* -> list(type, stored_width, layout) */
+SEXP nesstar_resolve_column(SEXP r_data_len, SEXP r_mode, SEXP r_fmt,
+                            SEXP r_width, SEXP r_total_rows) {
+    Resolved r = resolve_column(asInteger(r_mode), asInteger(r_fmt), asInteger(r_width),
+                                (size_t)asReal(r_data_len), (size_t)asReal(r_total_rows));
+    const char *names[] = {"type", "stored_width", "layout", ""};
+    SEXP out = PROTECT(mkNamed(VECSXP, names));
+    int text = r.mode == MODE_STRING;
+    SET_VECTOR_ELT(out, 0, mkString(text ? "character" : "numeric"));
+    SET_VECTOR_ELT(out, 1, ScalarInteger(text ? r.width : NA_INTEGER));
+    SET_VECTOR_ELT(out, 2, mkString(LAYOUT_NAMES[r.layout]));
+    UNPROTECT(1);
+    return out;
+}
+
 /*
  * nesstar_decode_column_range(read_fn, data_offset, data_length, mode, fmt,
  *                             offset_i64, width, total_rows, row_start, n_rows)
@@ -606,28 +682,23 @@ SEXP nesstar_decode_column_range(SEXP read_fn, SEXP r_data_offset, SEXP r_data_l
                                  SEXP r_row_start, SEXP r_n_rows) {
     size_t col_off = (size_t)asReal(r_data_offset);
     size_t col_len = (size_t)asReal(r_data_len);
-    int mode = asInteger(r_mode), fmt = asInteger(r_fmt), width = asInteger(r_width);
+    int fmt = asInteger(r_fmt), total = asInteger(r_total_rows);
     int row_start = asInteger(r_row_start), n_rows = asInteger(r_n_rows);
-    if (row_start < 0 || n_rows < 0) error("negative row range");
+    if (row_start < 0 || n_rows < 0 || (double)row_start + n_rows > total)
+        error("row range [%d, %d) outside the %d rows of the dataset",
+              row_start, row_start + n_rows, total);
 
-    /* older NSS files: numbers as mode 0 or 1, regions padded to k * (2n + 100), wrong widths */
-    if (mode == 0 || mode == MODE_STRING) {
-        size_t total = (size_t)asInteger(r_total_rows);
-        size_t num = column_bytes(MODE_NUMERIC, fmt, 0, total);
-        size_t text = column_bytes(MODE_STRING, fmt, width, total);
-        size_t padded = 2 * total + 100;
-        int numeric = num > 0 && col_len == num && (mode == 0 || text > col_len);
-        /* float64 regions can hold k * 8 bytes per row (NSS 68th Type 1
-         * Combined_multiplier: k = 2); the values are the first 8 * rows */
-        if (!numeric && mode == 0 && fmt == FMT_FLOAT64 && num > 0 &&
-            col_len != text && col_len % num == 0) numeric = 1;
-        mode = numeric ? MODE_NUMERIC : MODE_STRING;
-        if (!numeric && col_len != text && col_len % padded == 0) {
-            /* k <= UINT32_MAX / 100: data_length is 32-bit */
-            size_t k = col_len / padded;
-            if (fmt == FMT_FLOAT64 && k == 8) mode = MODE_NUMERIC;
-            else width = (int)k;
+    Resolved r = resolve_column(asInteger(r_mode), fmt, asInteger(r_width),
+                                col_len, (size_t)total);
+    int mode = r.mode, width = r.width;
+    if (r.layout == LAYOUT_EMPTY || r.layout == LAYOUT_UNSUPPORTED) {
+        SEXP out = PROTECT(allocVector(mode == MODE_STRING ? STRSXP : REALSXP, n_rows));
+        for (int k = 0; k < n_rows; k++) {
+            if (mode == MODE_STRING) SET_STRING_ELT(out, k, mkChar(""));
+            else REAL(out)[k] = NA_REAL;
         }
+        UNPROTECT(1);
+        return out;
     }
 
     /* two rows in each byte: start at the byte of the first row */
@@ -651,6 +722,7 @@ static const R_CallMethodDef CallEntries[] = {
     {"nesstar_parse_binary",       (DL_FUNC)&nesstar_parse_binary,       2},
     {"nesstar_decode_huffman",     (DL_FUNC)&nesstar_decode_huffman,     1},
     {"nesstar_decode_column_range",(DL_FUNC)&nesstar_decode_column_range,10},
+    {"nesstar_resolve_column",     (DL_FUNC)&nesstar_resolve_column,      5},
     {NULL, NULL, 0}
 };
 
